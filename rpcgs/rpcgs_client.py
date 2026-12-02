@@ -1,3 +1,8 @@
+"""Client-side optimization loop of RPCGS (Algorithm 1, Sections 4.1--4.4):
+proposal transfer (consensus generator + forwarded elite centers) decoupled from strictly local EI scoring.
+RPCGS 客户端优化循环（算法 1，第 4.1--4.4 节）：
+将联邦知识限制在候选提议生成阶段（共识生成器 + 精英中心），候选评分严格由本地 RBF 代理模型与 bootstrap EI 完成。
+"""
 from __future__ import annotations
 
 import json
@@ -5,10 +10,14 @@ import time
 from pathlib import Path
 
 import numpy as np
-from .framework import Client, record_runtime
 from scipy.stats import norm
 
-from .utils import (
+try:
+    from pyfmto.framework import Client, record_runtime
+except ImportError:  # Fallback when pyfmto is not installed | 未安装 pyfmto 时的回退导入
+    from .framework import Client, record_runtime
+
+from .rpcgs_utils import (
     Actions,
     ClientPackage,
     ConditionalGenerator,
@@ -22,71 +31,40 @@ from .utils import (
 
 
 class RpcgsClient(Client):
-    """
-    rbf_ridge: 1.0e-6
-    rbf_alpha: 1.0
-    bootstrap_num: 5
-    y_norm: zscore
-    candidate_random: 96
-    candidate_perturb: 48
-    candidate_generate: 64
-    candidate_boundary: 32
-    local_region: true
-    tr_init: 0.2
-    tr_min: 0.0125
-    tr_max: 0.5
-    tr_succ_tol: 3
-    tr_fail_tol: 0
-    pseudo_top_quantile: 0.15
-    acq_lambda: 2.0
-    generator_update_interval: 5
-    generator_max_true: 16
-    generator_max_pseudo: 24
-    q_targets: [0.2, 0.1, 0.05]
-    embed_dim: 8
-    generator_latent: 8
-    generator_hidden: 64
-    generator_epochs: 50
-    generator_lr: 0.001
-    generator_batch_size: 32
-    generator_backend: auto
-    generator_loss: mse
-    task_embed: rank
-    allocation: fixed
-    proposal: hybrid
-    center_alloc: uniform
-    center_scale: 0.5
-    hybrid_gen_share: 0.75
-    alloc_prior: [1.0, 9.0]
-    alloc_decay: 0.95
-    alloc_min_share: 0.05
-    diag_log: true
-    seed: 123
-    debug_level: DEBUG
+    """RPCGS client executing one synchronous federated round per expensive evaluation (Algorithm 1).
+    RPCGS 客户端，每次昂贵目标评估对应一轮同步联邦通信（算法 1）。
+
+    Default parameter values match Supplementary Table SII (identical across all benchmarks).
+    默认参数与补充材料表 SII 完全一致（跨所有测试基准与维度保持相同，无逐基准调参）。
     """
 
     def __init__(self, problem, **kwargs):
         super().__init__(problem)
         self.problem.auto_update_solutions = True
         g = kwargs.get
+        # 1. Local Gaussian RBF surrogate & bootstrap ensemble (Section 4.2)
+        # 1. 本地高斯 RBF 代理模型与 bootstrap 集成（第 4.2 节）
         self.rbf_ridge, self.rbf_alpha = float(g("rbf_ridge", 1e-6)), float(g("rbf_alpha", 1.0))
         self.bootstrap_num = int(g("bootstrap_num", 5))
-        # y_norm: objective values are z-scored on the client before fitting ("none" keeps raw values)
         self.y_norm = str(g("y_norm", "zscore")).lower()
+
+        # 2. Structured candidate pool of 240 points: uniform + trust-region + transferred + boundary (Section 4.3)
+        # 2. 240 点结构化候选池：均匀采样 96 + 自适应信赖域 48 + 联邦迁移提议 64 + 边界候选 32（第 4.3 节）
         self.candidate_random = int(g("candidate_random", 96))
         self.candidate_perturb = int(g("candidate_perturb", 48))
         self.candidate_generate = int(g("candidate_generate", 64))
-        # boundary candidates: the incumbent with one coordinate moved to its lower or upper bound (2 * dim points),
-        # then uniform samples with one random coordinate on a random bound
         self.candidate_boundary = int(g("candidate_boundary", 32))
-        # adaptive local region around the incumbent (TuRBO-style success/failure rule); false = fixed sigma 0.1
+
+        # Adaptive trust-region parameters following TuRBO [Eriksson et al., 2019]
+        # 参照 TuRBO [Eriksson et al., 2019] 的自适应信赖域半宽更新参数
         self.local_region = bool(g("local_region", True))
         self.tr_init, self.tr_min, self.tr_max = float(g("tr_init", 0.2)), float(g("tr_min", 0.0125)), float(g("tr_max", 0.5))
         self.tr_succ_tol = int(g("tr_succ_tol", 3))
         self.tr_fail_tol = int(g("tr_fail_tol", 0)) or max(4, self.dim)
         self.tr_radius, self._tr_succ, self._tr_fail = self.tr_init, 0, 0
-        # generator training data: true elites (best quantile) and the pool candidates whose surrogate quality
-        # mu - acq_lambda * normalized spread is in the best pseudo_top_quantile, all with weight 1
+
+        # 3. Conditional generator & task embedding parameters (Section 4.4)
+        # 3. 条件提议生成器与任务嵌入参数（第 4.4 节）
         self.pseudo_top_quantile = float(g("pseudo_top_quantile", 0.15))
         self.acq_lambda = float(g("acq_lambda", 2.0))
         self.generator_update_interval = int(g("generator_update_interval", 5))
@@ -94,38 +72,31 @@ class RpcgsClient(Client):
         self.generator_max_pseudo = int(g("generator_max_pseudo", 24))
         self.q_targets = list(g("q_targets", [0.2, 0.1, 0.05]))
         self.embed_dim = int(g("embed_dim", 8))
-        # task_embed: "rank" conditions the shared generator on the ranks of the local predictions on the shared
-        # reference points; "const" gives every client the same condition (ablation)
+        # task_embed: "rank" (default) or "const" (constant-embedding sensitivity ablation)
+        # task_embed："rank"（默认排序嵌入）或 "const"（常向量嵌入敏感性变体）
         self.task_embed = str(g("task_embed", "rank")).lower()
-        # allocation: "fixed" keeps the pool sizes above; "bandit" reallocates the same total among the four
-        # candidate sources (uniform, local region, generator, boundary) in proportion to default size times
-        # the source's estimated success rate. A round counts as a success for the source of the chosen point
-        # if it improves the incumbent; the rate is the mean of a Beta(alloc_prior) posterior on exponentially
-        # discounted counts (alloc_decay per round); every source keeps at least alloc_min_share of the pool.
+
+        # Optional ablation switches (fixed by default in RPCGS) | 可选消融开关（RPCGS 默认全固定）
         self.allocation = str(g("allocation", "fixed")).lower()
         self.alloc_prior = [float(v) for v in g("alloc_prior", [1.0, 9.0])]
         self.alloc_decay = float(g("alloc_decay", 0.95))
         self.alloc_min_share = float(g("alloc_min_share", 0.05))
         self._alloc_succ, self._alloc_tries = np.zeros(4), np.zeros(4)
-        # proposal: "generator" samples the shared conditional generator; "centers" proposes points around the
-        # elite centers of all clients (mean and spread of each client's best points in its unit cube, forwarded
-        # unchanged by the server) and around their average, the consensus center. Each proposal group is an
-        # arm; its first point is the center itself, the others are Gaussian with center_scale * spread.
-        # center_alloc: "uniform" splits the generator slots equally among arms; "bandit" splits them in
-        # proportion to each arm's estimated success rate (same Beta prior and decay as allocation), where a
-        # round is a success for the arm of the chosen point if it improves the incumbent.
+
+        # 4. Transfer-specific hyperparameters (Table 10): rho = 0.75, n_tr = 64, kappa = 0.5
+        # 4. 迁移专属超参数（表 10）：生成器占比 rho = 0.75、迁移槽位数 n_tr = 64、中心扰动尺度 kappa = 0.5
+        # proposal: "hybrid" (RPCGS), "generator" (Gen.-only), or "centers" (Cen.-only)
+        # proposal："hybrid"（完整 RPCGS）、"generator"（仅共识生成器）或 "centers"（仅精英中心）
         self.proposal = str(g("proposal", "hybrid")).lower()
         self.center_alloc = str(g("center_alloc", "uniform")).lower()
         self.center_scale = float(g("center_scale", 0.5))
-        # proposal "hybrid": the shared generator is the consensus arm (key 0) next to the client center arms;
-        # before any feedback the generator arm gets hybrid_gen_share of the slots and the center arms share the rest
         self.hybrid_gen_share = float(g("hybrid_gen_share", 0.75))
         self._centers: list[dict] = []
         self._arm_succ: dict = {}
         self._arm_tries: dict = {}
         self.diag_log = bool(g("diag_log", True))
         self.seed = g("seed", None)
-        self.debug_level = str(g("debug_level", "DEBUG")).upper()
+        self.debug_level = str(g("debug_level", "INFO")).upper()
         self.pull_repeat, self.pull_interval = int(g("pull_repeat", 300)), float(g("pull_interval", 1.0))
 
         self.rng = np.random.default_rng(self.seed)
@@ -139,7 +110,7 @@ class RpcgsClient(Client):
             lr=float(g("generator_lr", 1e-3)), epochs=int(g("generator_epochs", 50)),
             batch_size=int(g("generator_batch_size", 32)), backend=g("generator_backend", "auto"), seed=self.seed,
             loss=g("generator_loss", "mse"))
-        self._yn = (0.0, 1.0)  # mean, std
+        self._yn = (0.0, 1.0)
         self.version = 1
         self.d_share = None
         self.file_logger = None
@@ -147,7 +118,7 @@ class RpcgsClient(Client):
         self._last_generator_update_ver = 0
         self._last_choice = None
 
-    # ---------------------------------------------------------------- rounds
+    # ---------------------------------------------------------------- rounds / 联邦优化轮次
     def optimize(self):
         if self.d_share is None:
             self._initializing()
@@ -155,6 +126,9 @@ class RpcgsClient(Client):
             self._optimizing()
 
     def _initializing(self):
+        """Register client box bounds and download the shared reference set Z.
+        注册客户端搜索边界并下载共享参考点集 Z。
+        """
         self.request_server(ClientPackage(cid=self.id, action=Actions.PUSH_INIT,
                                           data={"dim": self.dim, "bound": (self.lb_vec, self.ub_vec)}))
         resp = self.request_server(ClientPackage(cid=self.id, action=Actions.PULL_INIT), repeat=100, interval=0.1)
@@ -166,18 +140,21 @@ class RpcgsClient(Client):
 
     @record_runtime("Total")
     def _optimizing(self):
+        """Execute the five steps of one RPCGS round (Algorithm 1).
+        执行一轮 RPCGS 的五个核心步骤（算法 1）。
+        """
         t0 = time.perf_counter()
-        self._fit_surrogates()
-        self._exchange_generator()
+        self._fit_surrogates()       # Step 1: fit local RBF + M bootstrap networks | 步骤 1：拟合本地 RBF 与 M 个 bootstrap 网络
+        self._exchange_generator()   # Steps 2-3: upload generator/center & receive broadcast | 步骤 2-3：上传并接收联邦广播
         t1 = time.perf_counter()
-        pool = self._build_pool()
+        pool = self._build_pool()    # Step 4: construct 240-point pool & score locally | 步骤 4：构建 240 候选池并本地预测
         if self.proposal != "centers" and (
                 self.version == 1 or self.version - self._last_generator_update_ver >= max(1, self.generator_update_interval)):
             self._train_generator(pool)
             self._last_generator_update_ver = self.version
         t2 = time.perf_counter()
         prev_best, radius = float(self.y_min), float(self.tr_radius)
-        next_x = self._select_by_ei(pool)
+        next_x = self._select_by_ei(pool)  # Step 5: select argmax local EI (Eq. (6)) | 步骤 5：最大化本地 EI 选点（式 (6)）
         t3 = time.perf_counter()
         next_y = float(np.asarray(self.problem.evaluate(next_x)).reshape(-1)[0])
         self._update_local_region(prev_best - next_y, prev_best)
@@ -190,7 +167,10 @@ class RpcgsClient(Client):
         self.version += 1
 
     def _exchange_generator(self):
-        """Upload the generator state and replace it by the server's average of all clients' generators."""
+        """Upload generator parameters & elite center; download consensus generator & all elite centers.
+        Local surrogates and evaluated archives never leave the client.
+        上传生成器参数与精英中心；下载共识生成器与全体精英中心。本地代理模型和已评估数据永不离开客户端。
+        """
         data = {}
         if self.proposal in ("centers", "hybrid"):
             data["center"] = self._elite_center()
@@ -203,18 +183,23 @@ class RpcgsClient(Client):
         self._centers = list(payload.get("centers") or [])
 
     def _elite_center(self) -> dict:
-        """Mean and spread of the client's elite points (best quantile, at most generator_max_true) in its unit cube."""
+        """Compute elite center (mean m_i^t and clipped coordinate-wise std v_i^t) in [0, 1]^d (Section 4.4).
+        在单位超立方体 [0, 1]^d 中计算精英中心（前 k_i 个最优解的均值 m_i^t 与下限截断标准差 v_i^t，第 4.4 节）。
+        """
         y = self.y.reshape(-1)
         k = int(min(self.generator_max_true, max(2, np.ceil(self.pseudo_top_quantile * y.size))))
         elite = to_unit_cube(self.x[np.argsort(y)[:k]], self.lb_vec, self.ub_vec)
         return {"mean": elite.mean(axis=0), "spread": np.maximum(elite.std(axis=0), 0.01)}
 
-    # ---------------------------------------------------------------- surrogate
+    # ---------------------------------------------------------------- local surrogate / 本地代理模型
     def _ty(self, y) -> np.ndarray:
         y = np.asarray(y, dtype=float)
         return y if self.y_norm == "none" else (y - self._yn[0]) / self._yn[1]
 
     def _fit_surrogates(self):
+        """Standardize observed objectives and fit local RBF + M bootstrap RBF models (Section 4.2).
+        对本地观测目标值标准化，并拟合主高斯 RBF 模型与 M 个 bootstrap RBF 集成模型（第 4.2 节）。
+        """
         y = np.asarray(self.y, dtype=float).reshape(-1)
         self._yn = (float(np.mean(y)), float(np.std(y)) or 1.0)
         ty = self._ty(self.y)
@@ -229,19 +214,23 @@ class RpcgsClient(Client):
             model.train(xu[b], ty[idx][b])
 
     def _predict(self, X: np.ndarray):
-        """Local mean and bootstrap spread on the normalized scale."""
+        """Predict local RBF mean mu_i(x) and bootstrap predictive spread s_hat_i(x) (Eq. (4)).
+        预测本地 RBF 均值 mu_i(x) 与 bootstrap 预测标准差 s_hat_i(x)（式 (4)）。
+        """
         mu = self.local_model.predict(X).reshape(-1)
         boot = np.stack([m.predict(X).reshape(-1) for m in self.bootstrap_models])
         return mu, np.std(boot, axis=0)
 
     def _task_embedding(self) -> np.ndarray:
-        """Ranks of the local predictions on the shared reference points, the generator's task condition."""
+        """Compute 8D rank-based task embedding e_i^t on shared reference points Z (Section 4.4).
+        在共享参考点集 Z 上根据本地代理预测排序计算 8 维任务嵌入 e_i^t（第 4.4 节）。
+        """
         if self.task_embed == "const":
             return np.full(self.embed_dim, 0.5)
         rank = self.local_model.predict(self.d_share).reshape(-1).argsort().argsort().astype(float)
         return reduce_signature(minmax_normalize(rank), self.embed_dim)
 
-    # ---------------------------------------------------------------- candidates
+    # ---------------------------------------------------------------- candidate pool / 候选池构建
     def _pool_sizes(self) -> np.ndarray:
         base = np.array([self.candidate_random, self.candidate_perturb, self.candidate_generate, self.candidate_boundary], float)
         if self.allocation != "bandit":
@@ -265,6 +254,9 @@ class RpcgsClient(Client):
 
     @record_runtime("Pool")
     def _build_pool(self) -> dict:
+        """Build structured candidate pool C_i^t = C_U U C_L U C_T U C_B and evaluate solely with local RBF.
+        构建结构化候选池 C_i^t = C_U U C_L U C_T U C_B，并仅使用本地代理模型预测均值与不确定性。
+        """
         n_uni, n_loc, n_gen, n_bnd = self._pool_sizes()
         blocks = [self.problem.random_uniform_x(n_uni).reshape(-1, self.dim),
                   self._local_candidates(n_loc),
@@ -273,15 +265,18 @@ class RpcgsClient(Client):
         arms = np.concatenate([np.full(len(blocks[0]) + len(blocks[1]), -1), self._gen_arms,
                                np.full(len(blocks[3]), -1)])
         X = np.vstack([b for b in blocks if b.size > 0])
-        source = np.concatenate([np.full(len(b), i) for i, b in enumerate(blocks)])  # 0 uniform 1 local 2 gen 3 bound
+        source = np.concatenate([np.full(len(b), i) for i, b in enumerate(blocks)])  # 0:C_U, 1:C_L, 2:C_T, 3:C_B
         mu, unc = self._predict(X)
         return {"X": X, "source": source, "arm": arms, "mu": mu, "unc": unc}
 
     def _local_candidates(self, num: int) -> np.ndarray:
+        """Sample C_L uniformly inside the adaptive trust region around the incumbent (Section 4.3).
+        在当前最优解周围的自适应信赖域超矩形内均匀采样本地精细候选集 C_L（第 4.3 节）。
+        """
         if num <= 0:
             return np.empty((0, self.dim))
         span = self.ub_vec - self.lb_vec
-        if self.local_region:  # uniform in a box of half-width tr_radius around the incumbent
+        if self.local_region:
             center = self.x[int(np.argmin(self.y.reshape(-1)))]
             return np.clip(center + self.rng.uniform(-1.0, 1.0, size=(num, self.dim)) * span * self.tr_radius,
                            self.lb_vec, self.ub_vec)
@@ -298,6 +293,9 @@ class RpcgsClient(Client):
         return self._generator_samples(num)
 
     def _generator_samples(self, num: int) -> np.ndarray:
+        """Sample proposals equally across target quantiles q in {0.2, 0.1, 0.05}.
+        在目标分位数 q in {0.2, 0.1, 0.05} 上等额采样共识生成器候选提议。
+        """
         if num <= 0:
             return np.empty((0, self.dim))
         emb = self._task_embedding()
@@ -306,8 +304,14 @@ class RpcgsClient(Client):
                           for q, c in zip(self.q_targets, counts)])
 
     def _center_candidates(self, num: int) -> np.ndarray:
-        """Proposals around every client's elite center and around the consensus center (arm key -1 is reserved
-        for non-center candidates; the consensus arm has key 0, client arms their client id)."""
+        """Construct C_T combining consensus generator (share rho) and forwarded elite centers (share 1 - rho).
+        Center slots follow equal fractional quota (1 - rho)*n_tr / K with largest-remainder rounding
+        (ties broken by ascending client ID); extra slots per center use Eq. (7) Gaussian perturbation.
+
+        构建迁移提议集 C_T：结合共识生成器（占比 rho）与转发精英中心（占比 1 - rho）。
+        精英中心名额按等额配额 (1 - rho)*n_tr / K 结合最大余数法分配（同余数按客户端 ID 升序）；
+        同一中心的额外槽位按式 (7) 施加高斯扰动。
+        """
         if not self._centers:
             self._gen_arms = np.full(0, -1)
             return np.empty((0, self.dim))
@@ -332,7 +336,7 @@ class RpcgsClient(Client):
         for k, n in zip(keys, counts):
             if n <= 0:
                 continue
-            if hybrid and k == 0:  # consensus arm: samples of the shared generator, in the unit cube
+            if hybrid and k == 0:
                 blocks.append(to_unit_cube(self._generator_samples(n), self.lb_vec, self.ub_vec))
                 labels.append(np.full(n, 0))
                 continue
@@ -353,6 +357,9 @@ class RpcgsClient(Client):
             self._arm_succ[k] = self._arm_succ.get(k, 0.0) + float(success)
 
     def _boundary_candidates(self, num: int) -> np.ndarray:
+        """Build C_B by projecting incumbent coordinates to bounds (2d points) plus random boundary samples.
+        构建边界候选集 C_B：将当前最优解逐维投影至上下界（2d 个点），其余槽位以单坐标固定边界的均匀采样补齐。
+        """
         if num <= 0:
             return np.empty((0, self.dim))
         inc = self.x[int(np.argmin(self.y.reshape(-1)))]
@@ -366,9 +373,12 @@ class RpcgsClient(Client):
             rand[np.arange(extra), cols] = np.where(side == 0, self.lb_vec[cols], self.ub_vec[cols])
         return np.vstack([proj, rand])[:num]
 
-    # ---------------------------------------------------------------- generator and selection
+    # ---------------------------------------------------------------- generator refit & local EI / 生成器训练与本地 EI 选择
     @record_runtime("Gen")
     def _train_generator(self, pool: dict):
+        """Refit local generator on top evaluated points T_{i,eval}^t and optimistic pool points T_{i,pool}^t (Eq. (9)).
+        使用最优已评估点 T_{i,eval}^t 与乐观代理高分候选点 T_{i,pool}^t 重新拟合本地生成器（式 (9)）。
+        """
         y = self.y.reshape(-1)
         q_true = empirical_quantiles(y)
         true_idx = np.where(q_true <= max(self.pseudo_top_quantile, min(self.q_targets)))[0]
@@ -384,6 +394,9 @@ class RpcgsClient(Client):
 
     @record_runtime("Select")
     def _select_by_ei(self, pool: dict) -> np.ndarray:
+        """Select next unevaluated infill point maximizing strictly local expected improvement (Eqs. (5)--(6)).
+        在排除已评估点后，选择最大化纯本地期望改进 EI_i(x) 的下一个填充点（式 (5)--(6)）。
+        """
         mu, sigma = pool["mu"], np.maximum(pool["unc"], 1e-12)
         best = float(self._ty(np.array([self.y_min])).reshape(-1)[0])
         z = (best - mu) / sigma
@@ -396,6 +409,9 @@ class RpcgsClient(Client):
         return self.problem.random_uniform_x(1).reshape(-1)
 
     def _update_local_region(self, improvement: float, prev_best: float):
+        """Update adaptive trust-region half-width r_i^t (Section 4.3, threshold 10^-3 |b_i^t|).
+        更新自适应信赖域半宽 r_i^t（第 4.3 节，有效改进阈值 10^-3 |b_i^t|）。
+        """
         if not self.local_region:
             return
         if improvement > 1e-3 * max(abs(prev_best), 1e-12):
@@ -406,7 +422,7 @@ class RpcgsClient(Client):
             self.tr_radius, self._tr_succ = min(2.0 * self.tr_radius, self.tr_max), 0
         elif self._tr_fail >= self.tr_fail_tol:
             self.tr_radius, self._tr_fail = 0.5 * self.tr_radius, 0
-            if self.tr_radius < self.tr_min:  # region collapsed: restart from the initial radius
+            if self.tr_radius < self.tr_min:
                 self.tr_radius = self.tr_init
 
     def _write_diagnostics(self, pool: dict, y: float, prev_best: float, radius: float, timing: dict):

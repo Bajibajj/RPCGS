@@ -1,0 +1,66 @@
+# Main benchmark configurations for RPCGS and compared baselines (Supplementary Section S1 & Table SII).
+# 主实验配置：RPCGS 及对比基线在 pyfmto / fmto 框架下的统一参数（对应补充材料第 S1 节与表 SII）。
+
+launcher:
+  algorithms:
+    - RPCGS
+    - FMTBO
+    - FD-EMD
+    - IAF-FBO
+  problems:
+    - Arxiv2017_10D       # 18-task EMT, d=10, K=18, B=110 (initial 2d+1=21)
+    - Arxiv2017_20D       # 18-task EMT, d=20, K=18, B=220 (initial 2d+1=41)
+    - Cec2022_10D         # 12-task CEC2022, d=10, K=12, B=110
+    - Cec2022_20D         # 12-task CEC2022, d=20, K=12, B=220
+    - Gecco2020_10D_T50   # 50-task Inverse Kinematics, d=10, K=50, B=110
+    - LandmineSVM_2D      # 29-task Landmine Detection SVM tuning, d=2, K=29, B=22 (initial 5)
+  repeat: 20
+  seed: 123
+
+algorithms:
+  RPCGS:
+    # Identical across all benchmarks and dimensions (no per-benchmark tuning)
+    # 所有基准与维度保持完全一致，无逐基准调参
+    client:
+      rbf_ridge: 1.0e-6            # Ridge penalty for local Gaussian RBF | 本地 RBF 岭正则系数
+      bootstrap_num: 5             # M = 5 bootstrap RBF models for EI spread | bootstrap 集成数
+      y_norm: zscore               # Per-client objective standardization | 客户端目标值标准化
+      candidate_random: 96         # |C_U| uniform global candidates | 均匀全局探索候选数
+      candidate_perturb: 48        # |C_L| adaptive trust-region candidates | 自适应信赖域候选数
+      candidate_generate: 64       # n_tr = 64 transferred proposals | 联邦迁移提议数
+      candidate_boundary: 32       # |C_B| boundary candidates | 边界候选数
+      local_region: true           # TuRBO-style adaptive trust region | 自适应信赖域开关
+      tr_init: 0.2                 # Initial half-width r_0 | 初始半宽
+      tr_min: 0.0125               # Reset threshold | 重置下界
+      tr_max: 0.5                  # Upper bound | 上界
+      tr_succ_tol: 3               # Expand after 3 consecutive improvements | 连续改进 3 轮翻倍
+      tr_fail_tol: 0               # 0 -> max(4, d) consecutive non-improvements | 0 表示 max(4, d)
+      proposal: hybrid             # Consensus generator + forwarded elite centers | 双源混合提议
+      hybrid_gen_share: 0.75       # rho = 0.75 (48 generator + 16 center slots) | 生成器占比
+      center_scale: 0.5            # kappa = 0.5 center perturbation scale | 精英中心扰动尺度
+      center_alloc: uniform        # Equal 16/K quota + largest-remainder rounding | 等额最大余数分配
+      task_embed: rank             # 8D rank-based task embedding on Z | 共享点排序任务嵌入
+      embed_dim: 8
+      generator_latent: 8
+      generator_hidden: 64         # Network architecture 17-64-32-d | 网络结构 17-64-32-d
+      generator_update_interval: 5 # Refit every 5 rounds | 每 5 轮重训一次
+      generator_epochs: 50
+      generator_lr: 0.001
+      generator_batch_size: 32
+      generator_loss: mse
+      q_targets: [0.2, 0.1, 0.05]  # Target quality quantiles | 目标质量分位数
+      pseudo_top_quantile: 0.15
+      acq_lambda: 2.0
+      generator_max_true: 16
+      generator_max_pseudo: 24
+    server:
+      d_share_size: 50             # |Z| = 50 shared Latin-hypercube reference points | 共享参考点数
+      collaborate: true
+
+  # Baseline defaults in fmto (Section S1) | fmto 基线默认配置（补充材料第 S1 节）
+  FMTBO:
+    note: "Aggregates GP hyperparameters of top 80% similar clients; GA acquisition search (20 generations)."
+  FD-EMD:
+    note: "Samples 20 RBF networks on server, distills global RBF; GA acquisition search (pop 100, 20 generations)."
+  IAF-FBO:
+    note: "Forms 6 client clusters over pairwise preference classifiers; CSO acquisition search (pop 100, 100 iterations)."

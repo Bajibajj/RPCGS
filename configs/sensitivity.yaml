@@ -1,0 +1,57 @@
+# One-at-a-time transfer hyperparameter sensitivity configurations (Section 5.7, Table 10, 20 paired runs).
+# 单因素迁移超参数敏感性实验配置（对应正文第 5.7 节与表 10，每组配置 20 次配对运行）。
+
+launcher:
+  problems:
+    - Arxiv2017_10D   # 18-task EMT, 10D
+    - Cec2022_10D     # 12-task CEC2022, 10D
+  repeat: 20
+  seed: 123
+
+algorithms:
+  Default:
+    base: RPCGS
+    # rho=0.75, n_tr=64, kappa=0.5, task_embed=rank
+
+  rho_0.5:
+    base: RPCGS
+    client:
+      hybrid_gen_share: 0.5
+
+  rho_0.9:
+    base: RPCGS
+    client:
+      hybrid_gen_share: 0.9
+
+  n_tr_32:
+    # Uniform block absorbs the difference (96 + 32 = 128) to keep |C| = 240 fixed
+    # 均匀采样槽位吸收差额（96 + 32 = 128），保持总候选池 |C| = 240 不变
+    base: RPCGS
+    client:
+      candidate_random: 128
+      candidate_generate: 32
+
+  n_tr_128:
+    # Uniform block absorbs the difference (96 - 64 = 32) to keep |C| = 240 fixed
+    # 均匀采样槽位吸收差额（96 - 64 = 32），保持总候选池 |C| = 240 不变
+    base: RPCGS
+    client:
+      candidate_random: 32
+      candidate_generate: 128
+
+  kappa_0.25:
+    base: RPCGS
+    client:
+      center_scale: 0.25
+
+  kappa_1.0:
+    base: RPCGS
+    client:
+      center_scale: 1.0
+
+  Const_embed:
+    # Replaces rank-based task embedding e_i^t with a constant vector
+    # 将基于排序的任务嵌入 e_i^t 替换为常向量
+    base: RPCGS
+    client:
+      task_embed: const

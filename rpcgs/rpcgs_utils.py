@@ -1,4 +1,6 @@
-"""Building blocks of RPCGS: least-squares RBF surrogate, conditional generator and small helpers."""
+"""Core utilities of RPCGS: Gaussian RBF surrogate, conditional proposal generator, and federated helpers.
+RPCGS 核心工具模块：高斯径向基函数（RBF）代理模型、条件提议生成器及联邦聚合辅助函数。
+"""
 from __future__ import annotations
 
 import os
@@ -9,8 +11,12 @@ from typing import Any, Optional
 
 import numpy as np
 from pyDOE3 import lhs
-from .framework import ClientPackage as Pkg
 from scipy.spatial.distance import cdist
+
+try:
+    from pyfmto.framework import ClientPackage as Pkg
+except ImportError:  # Fallback when pyfmto is not installed | 未安装 pyfmto 时的回退导入
+    from .framework import ClientPackage as Pkg
 
 try:
     import torch
@@ -24,6 +30,9 @@ _TORCH_CPU_THREADS_SET = False
 
 
 class Actions(Enum):
+    """Client--server communication actions in each federated round.
+    每轮联邦通信中的客户端--服务器交互动作枚举。
+    """
     PUSH_INIT = auto()
     PULL_INIT = auto()
     PUSH_UPDATE = auto()
@@ -31,6 +40,9 @@ class Actions(Enum):
 
 
 class ClientPackage(Pkg):
+    """Communication payload carrying client ID, action, round version, and model summary.
+    通信数据包：携带客户端编号、动作类型、通信轮次与模型摘要数据。
+    """
     def __init__(self, cid: int, action: Enum, version: int | None = None, data: Any = None):
         super().__init__(cid, action)
         self.version = version
@@ -38,6 +50,9 @@ class ClientPackage(Pkg):
 
 
 class RunFileLogger:
+    """Lightweight file logger for per-client and server diagnostics.
+    用于记录客户端与服务器运行日志的轻量级文件日志器。
+    """
     LEVELS = {"DEBUG": 10, "INFO": 20, "WARNING": 30, "ERROR": 40}
 
     def __init__(self, file_path: str | Path, level: str = "DEBUG"):
@@ -66,11 +81,17 @@ def make_run_tag() -> str:
 
 
 def init_samples(lb, ub, dim: int, size: int) -> np.ndarray:
+    """Generate shared Latin-hypercube reference points Z inside [lb, ub].
+    在 [lb, ub] 内生成用于构建任务嵌入的共享拉丁超立方参考点集 Z。
+    """
     lb, ub = np.asarray(lb, dtype=float), np.asarray(ub, dtype=float)
     return lhs(dim, samples=size) * (ub - lb) + lb
 
 
 def minmax_normalize(values: np.ndarray) -> np.ndarray:
+    """Min-max normalize a 1D array to [0, 1].
+    将一维数组按最小--最大值归一化至 [0, 1]。
+    """
     values = np.asarray(values, dtype=float).reshape(-1)
     if values.size == 0:
         return values
@@ -81,7 +102,9 @@ def minmax_normalize(values: np.ndarray) -> np.ndarray:
 
 
 def empirical_quantiles(values: np.ndarray) -> np.ndarray:
-    """Rank of each value scaled to [0, 1] (0 = smallest)."""
+    """Compute empirical rank quantiles scaled to [0, 1] (0 = best/smallest objective).
+    计算经验排序分位数并缩放至 [0, 1]（0 表示最优/最小目标值）。
+    """
     values = np.asarray(values, dtype=float).reshape(-1)
     q = np.zeros(values.size)
     if values.size > 1:
@@ -90,6 +113,9 @@ def empirical_quantiles(values: np.ndarray) -> np.ndarray:
 
 
 def reduce_signature(signature: np.ndarray, out_dim: int) -> np.ndarray:
+    """Subsample `out_dim` equally spaced entries from normalized prediction ranks (Eq. in Sec. 4.4).
+    从归一化预测排序向量中等距采样 out_dim 维作为任务嵌入（对应正文第 4.4 节）。
+    """
     signature = np.asarray(signature, dtype=float).reshape(-1)
     if signature.size == 0:
         return np.zeros(out_dim)
@@ -101,6 +127,9 @@ def reduce_signature(signature: np.ndarray, out_dim: int) -> np.ndarray:
 
 
 def to_unit_cube(X: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+    """Normalization map phi_i(x) from client box domain [lb, ub] to [0, 1]^d.
+    归一化映射 phi_i(x)：将客户端盒约束搜索空间 [lb, ub] 映射至单位超立方体 [0, 1]^d。
+    """
     lb, ub = np.asarray(lb, dtype=float).reshape(1, -1), np.asarray(ub, dtype=float).reshape(1, -1)
     den = ub - lb
     den[den == 0.0] = 1.0
@@ -108,12 +137,18 @@ def to_unit_cube(X: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
 
 
 def from_unit_cube(X: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+    """Inverse map phi_i^{-1} from [0, 1]^d back to client box domain [lb, ub].
+    逆映射 phi_i^{-1}：将单位超立方体 [0, 1]^d 中的点还原回客户端决策空间 [lb, ub]。
+    """
     lb, ub = np.asarray(lb, dtype=float).reshape(1, -1), np.asarray(ub, dtype=float).reshape(1, -1)
     return np.clip(lb + np.asarray(X, dtype=float) * (ub - lb), lb, ub)
 
 
 def average_generator_states(states: list[Optional[dict]], weights: np.ndarray) -> Optional[dict]:
-    """Weighted average of generator states; None unless every client has a trained generator."""
+    """Compute server-side equal-weight average of client generator parameters (Eq. (10)).
+    Returns None until every participating client has fitted its generator at least once.
+    计算服务器端客户端生成器参数的等权平均（式 (10)）；在所有客户端均至少拟合一次前返回 None。
+    """
     if not states or any(not s for s in states):
         return None
     w = np.asarray(weights, dtype=float)
@@ -128,8 +163,11 @@ def average_generator_states(states: list[Optional[dict]], weights: np.ndarray) 
 
 
 class LeastSquaresRBF:
-    """Gaussian RBF network: k-means centers, spreads alpha * distance to the nearest other center, and an
-    output layer solved by ridge-regularized least squares (bias not penalized)."""
+    """Local Gaussian RBF surrogate (Section 4.2, Eq. (3)):
+    k-means centers, nearest-center widths, and ridge-regularized least-squares output weights.
+    本地高斯径向基函数（RBF）代理模型（第 4.2 节，式 (3)）：
+    使用 k-means 确定中心、最近邻中心距离作为宽度，并通过岭正则最小二乘求解输出权重（偏置项不惩罚）。
+    """
 
     def __init__(self, dim: int, kernel_size: int, ridge: float = 1e-6, alpha: float = 1.0):
         self._dim, self._kernel_size, self._ridge, self._alpha = int(dim), int(kernel_size), float(ridge), float(alpha)
@@ -144,8 +182,9 @@ class LeastSquaresRBF:
         self._weight, self._bias, self._centers, self._std = other._weight, other._bias, other._centers, other._std
 
     def _find_center(self, x: np.ndarray):
-        """k-means++ followed by Lloyd iterations in plain NumPy (sklearn's KMeans calls threadpoolctl, which
-        deadlocks against library loading in other client threads of the same process)."""
+        """Pure-NumPy k-means++ and Lloyd iterations (thread-safe across concurrent clients).
+        纯 NumPy 实现的 k-means++ 与 Lloyd 迭代（多客户端并发线程安全）。
+        """
         k = self._kernel_size
         centers = [x[self._rng.integers(len(x))]]
         d2 = ((x - centers[0]) ** 2).sum(axis=1)
@@ -171,15 +210,19 @@ class LeastSquaresRBF:
         return np.exp(-(cdist(self._centers, x) / self._std.reshape(-1, 1)) ** 2).T
 
     def train(self, x: np.ndarray, y: np.ndarray):
+        """Fit RBF centers, widths, and ridge-regularized linear weights on (x, y).
+        在数据 (x, y) 上拟合 RBF 中心、核宽度与岭正则线性输出权重。
+        """
         x = np.asarray(x, dtype=float)
         y = np.asarray(y, dtype=float).reshape(x.shape[0], 1)
-        # k-means cannot place more centers than there are distinct points (bootstrap samples repeat rows)
+        # Cap center count at the number of distinct points (bootstrap resamples may repeat rows)
+        # 中心数不超过唯一观测点数量（bootstrap 重采样可能包含重复行）
         self._kernel_size = max(1, min(self._kernel_size, np.unique(x, axis=0).shape[0]))
         self._centers, self._std = self._find_center(x)
         design = np.hstack([self._hidden(x), np.ones((x.shape[0], 1))])
         gram = design.T @ design
         penalty = self._ridge * max(np.trace(gram) / design.shape[1], 1e-12) * np.eye(design.shape[1])
-        penalty[-1, -1] = 0.0
+        penalty[-1, -1] = 0.0  # Do not regularize bias term | 偏置项不施加正则化
         coef = np.linalg.solve(gram + penalty, design.T @ y)
         self._weight, self._bias = coef[:-1], coef[-1:].reshape(1, 1)
 
@@ -188,6 +231,9 @@ class LeastSquaresRBF:
 
 
 def _torch_device(backend: str):
+    """Select PyTorch compute device (CPU/CUDA) or disable PyTorch fallback.
+    选择 PyTorch 计算设备（CPU/CUDA），或回退至纯 NumPy 高斯采样模式。
+    """
     global _TORCH_CPU_THREADS_SET
     if torch is None or str(backend).lower() == "none":
         return False, None
@@ -205,7 +251,9 @@ def _torch_device(backend: str):
 
 if nn is not None:
     class _GeneratorNet(nn.Module):
-        """MLP; with gauss=True it outputs a mean and a standard deviation per coordinate instead of a point."""
+        """Fully connected proposal generator network: 17--64--32--d with ReLU hidden layers and sigmoid output.
+        全连接候选提议生成网络：17--64--32--d（ReLU 隐藏层，Sigmoid 输出层）。
+        """
 
         def __init__(self, input_dim: int, hidden_dim: int, out_dim: int, gauss: bool = False):
             super().__init__()
@@ -223,13 +271,14 @@ if nn is not None:
 
 
 class ConditionalGenerator:
-    """Maps (latent noise, target quantile q, task embedding) to a point in the unit cube.
+    """Quantile- and task-conditioned neural proposal generator G_Gamma(z, q, e) -> [0, 1]^d (Section 4.4).
+    Default MSE loss trains G_Gamma by Eq. (9) with Adam (lr=1e-3, 50 epochs, batch size 32).
+    If PyTorch is unavailable or backend='none', falls back to Gaussian sampling around the elite mean.
 
-    loss "mse": weighted regression on elite points (q = their quantile among the client's data); the output
-    depends little on the noise, so samples concentrate near a conditional mean. loss "gauss": the network
-    outputs a per-coordinate mean and standard deviation, trained by the weighted Gaussian negative
-    log-likelihood, and samples are drawn from that Gaussian. Without PyTorch it falls back to a Gaussian
-    around the weighted elite mean."""
+    分位数与任务条件化的神经提议生成器 G_Gamma(z, q, e) -> [0, 1]^d（第 4.4 节）。
+    默认采用均方误差损失按式 (9) 使用 Adam（学习率 1e-3、50 轮、批大小 32）训练；
+    若无 PyTorch 或设置 backend='none'，则回退为围绕精英均值的高斯采样。
+    """
 
     def __init__(self, dim: int, embed_dim: int, *, latent_dim: int = 8, hidden_dim: int = 64, lr: float = 1e-3,
                  epochs: int = 50, batch_size: int = 32, backend: str = "auto", seed: Optional[int] = None,
@@ -246,6 +295,9 @@ class ConditionalGenerator:
             if self.use_torch else None
 
     def fit(self, X_unit: np.ndarray, q_vals: np.ndarray, task_embed: np.ndarray, sample_weight: np.ndarray):
+        """Refit generator parameters on local training set T_i^t (Eq. (9)).
+        在本地训练集 T_i^t 上重新拟合生成器参数（式 (9)）。
+        """
         X_unit = np.asarray(X_unit, dtype=float)
         if X_unit.size == 0:
             return
@@ -281,6 +333,9 @@ class ConditionalGenerator:
         self.trained = True
 
     def sample(self, num: int, q_target: float, task_embed: np.ndarray, lb: np.ndarray, ub: np.ndarray) -> np.ndarray:
+        """Sample `num` candidate proposals conditioned on target quantile q_target and task_embed.
+        在给定目标分位数 q_target 与任务嵌入 task_embed 的条件下采样 num 个候选提议并映射回原空间。
+        """
         num = int(max(0, num))
         if num == 0:
             return np.empty((0, self.dim))
@@ -301,6 +356,9 @@ class ConditionalGenerator:
         return from_unit_cube(np.clip(samples, 0.0, 1.0), lb, ub)
 
     def get_state(self) -> Optional[dict]:
+        """Export trainable generator parameters for upload to the server.
+        导出可训练生成器参数用于上传至服务器。
+        """
         if not self.trained:
             return None
         if self.use_torch:
@@ -311,6 +369,9 @@ class ConditionalGenerator:
         return {"elite_mean": self.elite_mean.copy(), "elite_std": self.elite_std.copy()}
 
     def set_state(self, state: Optional[dict]):
+        """Load server-averaged consensus generator parameters.
+        加载服务器聚合后的共识生成器参数。
+        """
         if not state:
             return
         if self.use_torch and "weights" in state:

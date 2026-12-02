@@ -1,30 +1,43 @@
+"""Server-side aggregation of RPCGS (Section 4.4, Eq. (10)):
+equal-weight averaging of client generators and unchanged forwarding of elite centers.
+RPCGS 服务器端聚合模块（第 4.4 节，式 (10)）：
+对所有客户端生成器执行等权参数平均，并原样转发各客户端精英中心，无需相似度矩阵或客户端聚类。
+"""
 from __future__ import annotations
 
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-from .framework import Server, SyncDataManager
 
-from .utils import Actions, ClientPackage, RunFileLogger, average_generator_states, init_samples, make_run_tag
+try:
+    from pyfmto.framework import Server, SyncDataManager
+except ImportError:  # Fallback when pyfmto is not installed | 未安装 pyfmto 时的回退导入
+    from .framework import Server, SyncDataManager
+
+from .rpcgs_utils import Actions, ClientPackage, RunFileLogger, average_generator_states, init_samples, make_run_tag
 
 
 class RpcgsServer(Server):
-    """
-    d_share_size: 50
-    collaborate: true
-    debug_dir: out/rpcgs-debug
-    debug_level: DEBUG
+    """RPCGS federation server (no similarity matrix, routing, or surrogate aggregation).
+    RPCGS 联邦服务器（不计算任务相似度矩阵，不执行路由，也不聚合本地代理模型）。
+
+    Default YAML parameters / 默认参数:
+        d_share_size: 50         # Shared Latin-hypercube reference points | 共享拉丁超立方参考点数
+        collaborate: true        # false = No-collab. ablation | false 表示无协作消融
+        debug_dir: out/rpcgs-debug
+        debug_level: INFO
     """
 
     def __init__(self, **kwargs):
         super().__init__()
         self.d_share_size = int(kwargs.get("d_share_size", 50))
-        # collaborate: every client receives the equal-weight average of all clients' generator states;
-        # false is the no-collaboration ablation (each client keeps its own generator).
+        # collaborate=True: equal-weight consensus generator + all elite centers
+        # collaborate=False: No-collab. ablation (each client receives only its own center)
+        # collaborate=True：等权平均共识生成器 + 转发全部精英中心；False：无协作消融（仅返回自身中心）
         self.collaborate = bool(kwargs.get("collaborate", True))
         self.debug_root = Path(kwargs.get("debug_dir", "out/rpcgs-debug"))
-        self.debug_level = str(kwargs.get("debug_level", "DEBUG")).upper()
+        self.debug_level = str(kwargs.get("debug_level", "INFO")).upper()
         self.run_tag = make_run_tag()
         self.session_dir = self.debug_root / self.run_tag
         self.file_logger = RunFileLogger(self.session_dir / "server.log", level=self.debug_level)
@@ -35,6 +48,9 @@ class RpcgsServer(Server):
         self.done_vers: set[int] = {-1}
 
     def handle_request(self, pkg: ClientPackage) -> Any:
+        """Handle client init/update push and pull requests.
+        处理客户端的初始化与每轮上传/下载请求。
+        """
         if pkg.action == Actions.PUSH_INIT:
             data = pkg.data or {}
             self.dim = int(data["dim"])
@@ -54,7 +70,9 @@ class RpcgsServer(Server):
         raise ValueError(f"Unknown action: {pkg.action}")
 
     def _create_d_share_if_ready(self):
-        """Shared reference points (Latin hypercube over the union of the client boxes) for task embeddings."""
+        """Generate the shared reference set Z (50 LHS points over the union of client boxes) once.
+        所有客户端注册完成后，一次性在各客户端盒约束并集上生成 50 个共享拉丁超立方参考点 Z。
+        """
         if self.d_share is not None or self.num_clients <= 0 or len(self.client_bounds) < self.num_clients:
             return
         lbs, ubs = zip(*self.client_bounds.values())
@@ -66,14 +84,20 @@ class RpcgsServer(Server):
                 and self.clients_data.available_src_ver not in self.done_vers)
 
     def aggregate(self):
+        """Perform round-t server aggregation (Eq. (10)):
+        1) equal-weight average of all uploaded generator weights;
+        2) unchanged forwarding of all clients' elite centers ordered by client ID.
+
+        执行第 t 轮服务器聚合（式 (10)）：
+        1) 对所有上传的生成器参数进行等权平均得到共识生成器；
+        2) 按客户端 ID 升序原样转发所有客户端的精英中心。
+        """
         if not self.should_agg:
             return
         version = self.clients_data.available_src_ver
         uploads = [self.clients_data.get_src(cid, version).data or {} for cid in self.sorted_ids]
         states = [u.get("generator") for u in uploads]
         shared = average_generator_states(states, np.full(len(states), 1.0 / len(states))) if self.collaborate else None
-        # elite centers (proposal: centers) are forwarded unchanged with the owner's id; without collaboration a
-        # client only gets its own center back
         centers = [dict(u["center"], cid=int(cid)) for cid, u in zip(self.sorted_ids, uploads) if u.get("center")]
         for cid in self.sorted_ids:
             mine = centers if self.collaborate else [c for c in centers if c["cid"] == int(cid)]

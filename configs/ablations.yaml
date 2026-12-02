@@ -1,0 +1,38 @@
+# Component-wise ablation configurations (Section 5.1.3, Table 8, and Supplementary Tables SVIII--SX).
+# 逐组件消融实验配置（对应正文第 5.1.3 节、表 8 及补充材料表 SVIII--SX）。
+
+algorithms:
+  RPCGS:
+    base: RPCGS
+    note: "Full proposal transfer (consensus generator + elite centers) with local EI scoring."
+
+  Local-only:
+    # Removes all 64 transferred proposals and fills their slots with uniform samples
+    # 移除全部 64 个迁移提议，改由均匀采样填充
+    base: RPCGS
+    client:
+      candidate_random: 160
+      candidate_generate: 0
+    server:
+      collaborate: false
+
+  No-collab.:
+    # Retains both proposal sources using only the client's own generator and elite center
+    # 保留两种提议来源，但仅使用客户端自身的生成器与精英中心（无服务器跨客户端交换）
+    base: RPCGS
+    server:
+      collaborate: false
+
+  Gen.-only:
+    # Assigns all 64 transferred proposal slots to the consensus generator (rho = 1.0)
+    # 全部 64 个迁移提议槽位分配给共识生成器
+    base: RPCGS
+    client:
+      proposal: generator
+
+  Cen.-only:
+    # Assigns all 64 transferred proposal slots to the forwarded elite centers (rho = 0.0)
+    # 全部 64 个迁移提议槽位分配给转发的精英中心
+    base: RPCGS
+    client:
+      proposal: centers

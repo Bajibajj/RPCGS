@@ -1,17 +1,9 @@
+# Python / 临时文件
 __pycache__/
 *.py[cod]
+.pytest_cache/
 .venv/
 venv/
-.pytest_cache/
-.coverage
-htmlcov/
-.cache/
 out/
 *.log
-*.jsonl
-*.key
-*.pem
-.env
-.env.*
 .DS_Store
-Thumbs.db
